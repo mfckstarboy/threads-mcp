@@ -1,6 +1,6 @@
 {
   "name": "threads-mcp-server",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "MCP server for Threads - post text/image/video/carousel via Threads API",
   "type": "module",
   "bin": { "threads-mcp-server": "build/index.js" },

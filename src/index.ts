@@ -33,12 +33,34 @@ import { CallToolRequestSchema, ListToolsRequestSchema, Tool } from "@modelconte
 const GRAPH = process.env.THREADS_GRAPH_VERSION || "v1.0";
 const BASE = `https://graph.threads.net/${GRAPH}`;
 
+// ID cua Meta chi gom chu so, chu cai va dau gach duoi, vi du 123_456. Khong kiem
+// thi mot id nhu "me/accounts?fields=access_token&x=" doi han endpoint Graph API, va
+// "me/permissions" voi method DELETE thu hoi quyen cua token mac dinh tren server.
+const ID_RE = /^[0-9A-Za-z_]{1,64}$/;
+function safeId(v: any, label: string): string {
+  const raw = typeof v === "string" || typeof v === "number" ? String(v).trim() : "";
+  if (!ID_RE.test(raw)) throw new Error(`${label} khong hop le: chi nhan chu so, chu cai va dau gach duoi, toi da 64 ky tu.`);
+  return raw;
+}
+
 function cfg(a: any = {}) {
-  const UID = a.threads_user_id || process.env.THREADS_USER_ID || "";
-  const TOKEN = a.access_token || process.env.THREADS_ACCESS_TOKEN || "";
+  const argId = typeof a.threads_user_id === "string" || typeof a.threads_user_id === "number" ? String(a.threads_user_id).trim() : "";
+  const argToken = typeof a.access_token === "string" ? a.access_token.trim() : "";
   const missing: string[] = [];
+  // Truyen mot nua thi phai truyen du ca cap, KHONG roi ve credential mac dinh cua
+  // server. Mot o access_token de trong tung lam bai cua tai khoan nay dang len tai
+  // khoan khac ma van bao thanh cong.
+  if (argId || argToken) {
+    if (!argId) missing.push("threads_user_id (da truyen access_token nen phai truyen du ca cap)");
+    if (!argToken) missing.push("access_token (da truyen threads_user_id nen phai truyen du ca cap)");
+    if (argId) safeId(argId, "threads_user_id");
+    return { UID: argId, TOKEN: argToken, missing };
+  }
+  const UID = process.env.THREADS_USER_ID || "";
+  const TOKEN = process.env.THREADS_ACCESS_TOKEN || "";
   if (!UID) missing.push("threads_user_id (hoac bien moi truong THREADS_USER_ID)");
   if (!TOKEN) missing.push("access_token (hoac bien moi truong THREADS_ACCESS_TOKEN)");
+  if (UID) safeId(UID, "THREADS_USER_ID");
   return { UID, TOKEN, missing };
 }
 
@@ -112,8 +134,8 @@ async function handle(name: string, a: any): Promise<any> {
       return publish(c, { media_type: "CAROUSEL", children: childIds.join(","), text: a.text }, true, a);
     }
     case "list_threads": return api(`/${c.UID}/threads`, "GET", { limit: a.limit ?? 10, fields: "id,text,media_type,permalink,timestamp" }, a);
-    case "get_thread": return api(`/${a.thread_id}`, "GET", { fields: "id,text,media_type,permalink,timestamp,username" }, a);
-    case "get_replies": return api(`/${a.thread_id}/replies`, "GET", { fields: "id,text,username,timestamp" }, a);
+    case "get_thread": return api(`/${safeId(a.thread_id, "thread_id")}`, "GET", { fields: "id,text,media_type,permalink,timestamp,username" }, a);
+    case "get_replies": return api(`/${safeId(a.thread_id, "thread_id")}/replies`, "GET", { fields: "id,text,username,timestamp" }, a);
     case "reply": return publish(c, { media_type: "TEXT", text: a.text, reply_to_id: a.reply_to_id }, false, a);
     default: throw new Error(`Unknown tool: ${name}`);
   }
@@ -123,7 +145,7 @@ async function handle(name: string, a: any): Promise<any> {
 // "Already connected to a transport" cho moi request den trong luc request truoc
 // con mo, va cac tool cho Meta xu ly video giu response toi 60 giay.
 function buildServer(): Server {
-  const server = new Server({ name: "threads-mcp-server", version: "1.1.0" }, { capabilities: { tools: {} } });
+  const server = new Server({ name: "threads-mcp-server", version: "1.2.0" }, { capabilities: { tools: {} } });
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
   server.setRequestHandler(CallToolRequestSchema, async (req) => {
     try {
