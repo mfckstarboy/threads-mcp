@@ -80,7 +80,53 @@ async function api(path: string, method: "GET" | "POST", params: Record<string, 
   if (method === "GET") url += `?${body.toString()}`;
   else opt.body = body;
   const res = await fetch(url, opt);
-  return res.json();
+  return redactToken(await res.json(), c.TOKEN);
+}
+
+// Graph API paging links ("paging.next") repeat the access token in their query string. They are
+// dropped from every answer so the token never reaches the model's context or a log.
+function redactToken(value: any, token: string): any {
+  if (Array.isArray(value)) return value.map((item) => redactToken(item, token));
+  if (value && typeof value === "object") {
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if ((k === "next" || k === "previous") && typeof v === "string" && v.includes("access_token=")) continue;
+      out[k] = redactToken(v, token);
+    }
+    return out;
+  }
+  if (typeof value === "string" && token && value.includes(token)) return value.split(token).join("[redacted]");
+  return value;
+}
+
+// Insights (permission threads_manage_insights). Post metrics are lifetime totals.
+const POST_METRICS = ["views", "likes", "replies", "reposts", "quotes", "shares"];
+const ACCOUNT_METRICS = ["views", "likes", "replies", "reposts", "quotes", "clicks", "followers_count"];
+
+function pickMetrics(requested: any, allowed: string[]): string {
+  const list = Array.isArray(requested) ? requested.filter((m) => typeof m === "string" && allowed.includes(m)) : [];
+  return (list.length ? list : allowed).join(",");
+}
+
+// { data: [{ name, values: [{ value }] | total_value: { value } }] } -> { views: 12, likes: 3 }
+function flattenInsights(res: any): Record<string, any> {
+  if (!res || !Array.isArray(res.data)) return { error: res?.error?.message || "No insights returned", detail: res?.error };
+  const out: Record<string, any> = {};
+  for (const m of res.data) {
+    if (!m || typeof m.name !== "string") continue;
+    if (m.total_value && typeof m.total_value.value === "number") out[m.name] = m.total_value.value;
+    else if (Array.isArray(m.link_total_values)) out[m.name] = m.link_total_values.map((l: any) => ({ url: l.link_url, clicks: l.value }));
+    else if (Array.isArray(m.values)) out[m.name] = m.values.reduce((sum: number, v: any) => sum + (typeof v?.value === "number" ? v.value : 0), 0);
+  }
+  return out;
+}
+
+// A date ("2026-11-01") or unix seconds -> unix seconds, as the insights endpoint wants it.
+function toUnixSeconds(v: any, label: string): number | undefined {
+  if (v === undefined || v === null || v === "") return undefined;
+  const n = typeof v === "number" || /^\d+$/.test(String(v)) ? Number(v) : Math.floor(Date.parse(String(v)) / 1000);
+  if (!Number.isFinite(n) || n <= 0) throw new Error(`${label} khong hop le: dung ngay YYYY-MM-DD hoac unix seconds.`);
+  return n;
 }
 
 function sleep(ms: number) { return new Promise((r) => setTimeout(r, ms)); }
@@ -111,6 +157,9 @@ const TOOLS: Tool[] = [
   { name: "list_threads", description: "Lay danh sach bai da dang tren Threads.", inputSchema: { type: "object", properties: { limit: { type: "number", description: "mac dinh 10" }, ...CRED_PROPS } } },
   { name: "get_thread", description: "Lay chi tiet mot bai theo thread_id.", inputSchema: { type: "object", properties: { thread_id: { type: "string" }, ...CRED_PROPS }, required: ["thread_id"] } },
   { name: "get_replies", description: "Lay cac reply cua mot bai.", inputSchema: { type: "object", properties: { thread_id: { type: "string" }, ...CRED_PROPS }, required: ["thread_id"] } },
+  { name: "get_thread_insights", description: "Lay so lieu cua mot bai: views, likes, replies, reposts, quotes, shares (can quyen threads_manage_insights).", inputSchema: { type: "object", properties: { thread_id: { type: "string" }, ...CRED_PROPS }, required: ["thread_id"] } },
+  { name: "list_threads_with_insights", description: "Lay danh sach bai da dang kem so lieu tung bai (views, likes, replies, reposts, quotes, shares). Toi da 50 bai moi lan goi.", inputSchema: { type: "object", properties: { limit: { type: "number", description: "mac dinh 25, toi da 50" }, since: { type: "string", description: "YYYY-MM-DD hoac unix seconds (tuy chon)" }, until: { type: "string", description: "YYYY-MM-DD hoac unix seconds (tuy chon)" }, ...CRED_PROPS } } },
+  { name: "get_account_insights", description: "Lay so lieu tai khoan trong mot khoang thoi gian: views, likes, replies, reposts, quotes, clicks (click vao link), followers_count.", inputSchema: { type: "object", properties: { since: { type: "string", description: "YYYY-MM-DD hoac unix seconds (tuy chon)" }, until: { type: "string", description: "YYYY-MM-DD hoac unix seconds (tuy chon)" }, metrics: { type: "array", items: { type: "string" }, description: "mac dinh: tat ca" }, ...CRED_PROPS } } },
   { name: "reply", description: "Tra loi (reply) vao mot bai Threads.", inputSchema: { type: "object", properties: { reply_to_id: { type: "string" }, text: { type: "string" }, ...CRED_PROPS }, required: ["reply_to_id", "text"] } },
 ];
 
@@ -136,6 +185,33 @@ async function handle(name: string, a: any): Promise<any> {
     case "list_threads": return api(`/${c.UID}/threads`, "GET", { limit: a.limit ?? 10, fields: "id,text,media_type,permalink,timestamp" }, a);
     case "get_thread": return api(`/${safeId(a.thread_id, "thread_id")}`, "GET", { fields: "id,text,media_type,permalink,timestamp,username" }, a);
     case "get_replies": return api(`/${safeId(a.thread_id, "thread_id")}/replies`, "GET", { fields: "id,text,username,timestamp" }, a);
+    case "get_thread_insights":
+      return flattenInsights(await api(`/${safeId(a.thread_id, "thread_id")}/insights`, "GET", { metric: POST_METRICS.join(",") }, a));
+    case "list_threads_with_insights": {
+      const limit = Math.min(Math.max(Number(a.limit) || 25, 1), 50);
+      const list: any = await api(`/${c.UID}/threads`, "GET", {
+        limit,
+        fields: "id,text,media_type,permalink,timestamp",
+        since: toUnixSeconds(a.since, "since"),
+        until: toUnixSeconds(a.until, "until"),
+      }, a);
+      if (!Array.isArray(list?.data)) return list;
+      const rows: any[] = [];
+      // Five at a time: enough to be quick, few enough to stay under the API's rate limit.
+      for (let i = 0; i < list.data.length; i += 5) {
+        const chunk = list.data.slice(i, i + 5);
+        const insights = await Promise.all(chunk.map((post: any) =>
+          api(`/${safeId(post.id, "thread_id")}/insights`, "GET", { metric: POST_METRICS.join(",") }, a).then(flattenInsights).catch((e: any) => ({ error: e.message }))));
+        chunk.forEach((post: any, index: number) => rows.push({ ...post, insights: insights[index] }));
+      }
+      return { data: rows, count: rows.length };
+    }
+    case "get_account_insights":
+      return flattenInsights(await api(`/${c.UID}/threads_insights`, "GET", {
+        metric: pickMetrics(a.metrics, ACCOUNT_METRICS),
+        since: toUnixSeconds(a.since, "since"),
+        until: toUnixSeconds(a.until, "until"),
+      }, a));
     case "reply": return publish(c, { media_type: "TEXT", text: a.text, reply_to_id: a.reply_to_id }, false, a);
     default: throw new Error(`Unknown tool: ${name}`);
   }
